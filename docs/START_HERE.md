@@ -1,40 +1,76 @@
-# 快速开始
+# 使用指南
 
-## 论文主对照 S / U / A / B / v4
+从[三帧示例](../README.md#跑一个三帧示例)开始，或直接接入已有的分割器。以下命令均在仓库根目录运行。
 
-以下命令在仓库根目录运行。人工示例自带三帧输入，可验证入口及输出格式。
+## 准备一个连续片段
 
-v1.0.0 在 Windows 的独立 Python 3.12 虚拟环境中验收，使用 NumPy 2.5.5、SciPy 1.18.1 和 Pillow 13.0.0。
+假设 `frames` 是按时间排列的 RGB 图像，`probabilities` 是分割器在相同裁剪区域输出的前景概率。把同一时刻的图像和概率放在相同下标。
+
+```python
+import numpy as np
+
+rgb = np.stack(frames)
+raw_probability = np.stack(probabilities).astype(np.float32)
+assert rgb.dtype == np.uint8 and rgb.shape[1:] == (256, 256, 3)
+assert len(rgb) > 0 and raw_probability.shape == rgb.shape[:3]
+assert np.isfinite(raw_probability).all()
+assert 0 <= raw_probability.min() <= raw_probability.max() <= 1
+np.savez_compressed("clip.npz", rgb=rgb, raw_probability=raw_probability)
+```
+
+如果使用 OpenCV 解码，先将 BGR 转成 RGB。分割器输出为 logits 时，按训练时的类别定义转换为前景概率，保留阈值化前的数值。遇到剪辑切换或不同轨段，分别保存并运行各片段。
 
 ```bash
 python -m pip install -r requirements-conditional.txt
-python tools/run_fusion_comparison.py --demo --output runs/fusion_demo.npz
 python tools/run_fusion_comparison.py --input clip.npz --output runs/clip_fusion.npz
 ```
 
-`clip.npz` 包含时间顺序排列的 `rgb`（形状 `T×256×256×3`，uint8）和 `raw_probability`（形状 `T×256×256`，原始前景概率，浮点数且在 [0, 1]）。RGB 与概率需逐帧对齐。每次调用处理一个连续片段，新片段应单独运行。该入口从分割概率开始运行，前端训练和推理见本页后续说明。
+## 在 Python 中调用 compare
 
-| 输出键 | 对照设置 |
+```python
+import numpy as np
+from tools.run_fusion_comparison import compare
+
+with np.load("clip.npz", allow_pickle=False) as clip:
+    result = compare(clip["rgb"], clip["raw_probability"])
+
+mask = result["A"] >= result["threshold"]
+dx, dy = result["displacement_xy"][-1]
+print(mask.shape, dx, dy)
+```
+
+## 读取输出
+
+命令行生成的 NPZ 和 `compare` 返回的字典使用相同的键。五个分支都是形状为 `(T, 256, 256)` 的 float32 前景概率。
+
+| 键 | 作用 |
 | --- | --- |
-| `S` | 单帧原始概率 |
-| `U` | 零位移等权融合 |
-| `A` | 视觉亚像素位移对齐及等权融合 |
-| `B` | 相同估计位移下的保守融合 |
-| `v4` | 相同估计位移下的条件纠错与当前局部种子 |
+| `S` | 当前帧原始概率，作为对照 |
+| `U` | 直接叠加相同像素坐标的历史预测 |
+| `A` | 用估计位移对齐历史预测后等权融合 |
+| `B` | 采用 A 的位移，降低与当前预测冲突的历史权重 |
+| `v4` | 采用 A 的位移，结合局部图像和当前前景响应进行条件纠错 |
+| `threshold` | 二值化阈值 0.50，等于阈值的像素计入前景 |
+| `displacement_xy` | 形状为 `(T, 2)`，表示上一帧到当前帧的横向和纵向位移，单位为像素，向右和向下为正 |
 
-五组输出均为 `T×256×256` 的 float32 概率图。使用 `probability >= threshold` 得到掩膜，`threshold` 固定为 0.50。`displacement_xy[t]` 为上一帧到第 t 帧的估计位移（单位像素，顺序为 dx、dy），首帧与配准拒绝处为 NaN。拒绝时，A、B、v4 回到 S，U 仍按零位移定义计算。该入口复用保留来源对照的三帧窗口和融合实现，结果汇总见[保留来源评价](heldout_motion_sampling_results.md)。
+U 和 A 在有效位置对当前帧及最多两帧历史取等权平均。历史越界时，对应份额沿用当前预测。当前概率达到 0.70 时，两者的输出都至少为 0.50。比较两者时应保持这条规则一致。
+
+## 常见问题
+
+- **首帧位移为 NaN**。第一帧没有历史观测，五组输出均等于当前概率。后续帧的 NaN 表示本次配准被拒绝，A、B 和 v4 回到单帧，U 继续按零位移融合。
+- **输出文件已存在**。命令行只创建新文件，再次运行时请更换输出路径。
+- **目标出现拖影**。先检查 RGB 和概率是否使用相同时间戳、裁剪和缩放，再比较 U、A 的差异以及逐帧位移。连续片段应在相机切换处重新开始。
+- **只想调试一段代码**。调用 `compare` 可以直接在内存里检查输出。下方的 `MotionFeedback.step` 是按帧接收数据的另一套接口，使用独立的分支名称。
 
 ## 运动反馈原型
 
-本页介绍Python运动反馈示例、原始概率接入和MATLAB分割训练。方法与对照关系见[v3实验报告](algorithm_v3_prototype_results.md)。
+方法与对照关系见[v3实验报告](algorithm_v3_prototype_results.md)。
 
 条件式历史纠错的运行入口、人工检查与开发批次结果见[对齐与门控实验](algorithm_conditional_gate_study.md)。
 
-## 安装与运行示例
+### 安装与运行示例
 
 ```bash
-git clone https://github.com/LevinJustus/rail-surface-motion-research.git
-cd rail-surface-motion-research
 python -m pip install -r requirements-v3.txt
 python tools/run_v3_feedback_batch.py --contracts-only --out runs/v3_contracts_demo
 python tools/run_v3_feedback_challenge.py --out runs/v3_challenge_demo
@@ -49,7 +85,7 @@ Python依赖为NumPy、SciPy、Pillow，绘图使用Matplotlib。历史运行环
 
 人工场景用于观察机制行为，输入概率由脚本构造。每次使用新的输出目录名；生成结果统一写入`runs/`。
 
-## 接入分割概率
+### 接入分割概率
 
 在仓库根目录使用：
 
@@ -123,7 +159,7 @@ train_full_baseline(DATA_ROOT, ...
 | v2风险诊断与消融 | [有界诊断](step13e3_training_diagnostic_results.md)、[冲突项消融](step13e4_conflict_ablation_results.md) |
 | v3运动反馈 | [原型与人工挑战](algorithm_v3_prototype_results.md) |
 
-历史批次驱动器按协议读取图像、原始概率、运动记录和评价标签。准备对应缓存后可运行相同对照；自定义输入可优先通过`MotionFeedback.step`接入。输入格式与来源见[数据与复现](PUBLICATION_POLICY.md)。
+历史批次驱动器按协议读取图像、原始概率、运动记录和评价标签。准备对应缓存后可运行相同对照；自定义片段可以直接调用 `compare`。输入格式与来源见[数据与复现](PUBLICATION_POLICY.md)。
 
 ---
 
